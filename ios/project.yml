@@ -1,0 +1,100 @@
+# The iPad app, and the Mac app as the App Store takes it (sandboxed), from the same sources: UIKit under the one,
+# AppKit under the other. `xcodegen --spec ios/project.yml` writes the project. ./run.sh still builds the Mac app
+# for everyday use without Xcode.
+name: SalleVerte
+options:
+  bundleIdPrefix: com.slipperysign
+  deploymentTarget: { iOS: "18.0", macOS: "15.0" }
+  developmentLanguage: en
+packages:
+  RouletteBenchmark: { path: .. }
+targets:
+  SalleVerte:
+    type: application
+    platform: iOS
+    sources:
+      - path: ../Sources/RouletteApp
+        name: App
+      - path: ../Assets/Shaders.metal
+        buildPhase: sources
+      - path: ../Assets
+        type: folder
+        buildPhase: resources
+      - path: Images.xcassets
+    dependencies:
+      - package: RouletteBenchmark
+        product: CasinoCore
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Salle Verte
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        LSApplicationCategoryType: public.app-category.casino-games
+        ITSAppUsesNonExemptEncryption: false
+        UILaunchScreen: { UIColorName: Launch }
+        UIStatusBarHidden: true
+        UIApplicationSupportsIndirectInputEvents: true
+        UIRequiredDeviceCapabilities: [arm64, metal]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UIRequiresFullScreen: true          # landscape only, so the iPad build opts out of multitasking
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.slipperysign.salleverte
+        PRODUCT_NAME: Salle Verte
+        TARGETED_DEVICE_FAMILY: "2"
+        SWIFT_VERSION: "6.0"
+        SWIFT_OPTIMIZATION_LEVEL: "-O"
+        MTL_FAST_MATH: YES
+        CODE_SIGN_STYLE: Automatic
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+  SalleVerteMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: ../Sources/RouletteApp
+        name: App
+      - path: ../Assets/Shaders.metal
+        buildPhase: sources
+      - path: ../Assets
+        type: folder
+        buildPhase: resources
+      - path: Mac.xcassets
+    dependencies:
+      - package: RouletteBenchmark
+        product: CasinoCore
+    entitlements:
+      path: SalleVerteMac.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+    info:
+      path: InfoMac.plist
+      properties:
+        CFBundleDisplayName: Salle Verte
+        CFBundleName: Salle Verte
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        LSApplicationCategoryType: public.app-category.casino-games
+        ITSAppUsesNonExemptEncryption: false
+        NSHighResolutionCapable: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.slipperysign.salleverte
+        PRODUCT_NAME: Salle Verte
+        SWIFT_VERSION: "6.0"
+        SWIFT_OPTIMIZATION_LEVEL: "-O"
+        MTL_FAST_MATH: YES
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_HARDENED_RUNTIME: YES
+        # Apple silicon only, as the everyday build: the plate decoder uses Float16, which Intel Macs lack
+        ARCHS: arm64
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+schemes:
+  SalleVerte:
+    build: { targets: { SalleVerte: all } }
+    run: { config: Release }
+  SalleVerteMac:
+    build: { targets: { SalleVerteMac: all } }
+    run: { config: Release }
