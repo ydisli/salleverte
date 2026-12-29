@@ -202,14 +202,29 @@ final class GameModel {
         let omega = rotorOmega
         launchFrom = ballPosition(at: now())
         launchStart = now()
-        Task.detached(priority: .userInitiated) {
+        let planStart = now()
+        Task.detached(priority: .utility) {
             let r = RouletteSpinPlanner.plan(target: number, rotorAngle0: rotorAt, rotorOmega: omega,
                                              launchAngle: launchAngle, seed: seed)
             await MainActor.run {
+                if PerfLog.shared != nil { print(String(format: "PLAN %.3f s, number %d", self.now() - planStart, r.number)); fflush(stdout) }
                 self.result = r
                 self.spinStart = max(start, self.now() + 0.05)
                 self.phase = .launching
                 self.audio.schedule(r.impacts, startingIn: self.spinStart - self.now())
+                self.finishOnTime(r)
+            }
+        }
+    }
+
+    /// The ball moves on whenever a frame is drawn. If none are (the window hidden, or the Mac too busy to draw),
+    /// the round still ends on time, so it is never left half-spun with the wheel's sound running on.
+    private func finishOnTime(_ r: BallSimulation.Result) {
+        let end = spinStart + Double(r.frames.count) / BallSimulation.sampleRate + 0.25
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(max(0, end - self.now())))
+            if self.result?.settleTime == r.settleTime, self.result?.frames.count == r.frames.count {
+                _ = self.ballPosition(at: self.now())
             }
         }
     }
@@ -249,7 +264,21 @@ final class GameModel {
             self.credits += self.lastReturn
             self.resolution = nil
             self.phase = .betting
+            self.spinAgain()
         }
+    }
+
+    /// ROULETTE_SPINS=n (reviews only): after the first spin, n more, one after another, then the app quits.
+    @ObservationIgnored private var spinsLeft = Int(ProcessInfo.processInfo.environment["ROULETTE_SPINS"] ?? "")
+    private func spinAgain() {
+        guard let left = spinsLeft else { return }
+        if left <= 0 {
+            PerfLog.shared?.summary()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { exit(0) }
+            return
+        }
+        spinsLeft = left - 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.spin() }
     }
 
     // MARK: what the renderer draws

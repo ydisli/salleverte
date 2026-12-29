@@ -26,7 +26,8 @@ final class TrackingMTKView: MTKView {
         reviewTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.window?.orderOut(nil); self?.draw() }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { print("REVIEW gave up"); exit(3) }
+        let limit = ProcessInfo.processInfo.environment["ROULETTE_SPINS"] != nil ? 900.0 : 60   // a run of spins takes minutes
+        DispatchQueue.main.asyncAfter(deadline: .now() + limit) { print("REVIEW gave up"); exit(3) }
     }
     var onMouse: ((SIMD2<Float>) -> Void)?
     var onClick: ((SIMD2<Float>, Bool) -> Void)?
@@ -269,7 +270,10 @@ struct MetalView {
                 DispatchQueue.main.asyncAfter(deadline: .now() + spinAt) { model.spin() }
             }
             Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
-                MainActor.assumeIsolated { if env["ROULETTE_PERF"] != nil { print(String(format: "GPU %.2f ms", r.frameTimeMS)) } }
+                MainActor.assumeIsolated {
+                    guard env["ROULETTE_PERF"] != nil else { return }
+                    print(String(format: "GPU %.2f ms, %@, wheel sound %.2f", r.frameTimeMS, "\(model.phase)", model.audio.rollingSpeed())); fflush(stdout)
+                }
             }
             v.onMouse = { [weak r] m in
                 r?.mouse = m

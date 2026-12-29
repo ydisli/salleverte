@@ -219,13 +219,21 @@ public struct BallSimulation: Sendable {
 }
 
 /// Finds launch conditions whose physics lands on a pre-decided number.
+///
+/// A few workers, not every core: the search runs beside the picture and the rest of the Mac, and a throw takes
+/// a couple of milliseconds, so a handful find the number in a few dozen milliseconds. It always ends: after
+/// `timeLimit` seconds the first throw that settled is taken (the caller pays out the number it lands on).
 public enum RouletteSpinPlanner {
     public static func plan(target number: Int, rotorAngle0: Double, rotorOmega: Double,
-                            launchAngle: Double, seed: UInt64) -> BallSimulation.Result {
+                            launchAngle: Double, seed: UInt64,
+                            workers: Int = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2)),
+                            timeLimit: Double = 3.0) -> BallSimulation.Result {
         let target = EuropeanRoulette.pocketIndex(of: number)
-        let batch = max(8, ProcessInfo.processInfo.activeProcessorCount)
+        let batch = max(1, workers)
+        let started = Date()
         var round: UInt64 = 0
         var fallback: BallSimulation.Result? = nil
+        var any: BallSimulation.Result? = nil
         while true {
             let results = UnsafeMutableBufferPointer<BallSimulation.Result?>.allocate(capacity: batch)
             results.initialize(repeating: nil)
@@ -235,15 +243,16 @@ public enum RouletteSpinPlanner {
                     rotorAngle0: rotorAngle0, rotorOmega: rotorOmega,
                     ballAngle0: launchAngle + Double.random(in: -0.25...0.25, using: &rng),
                     ballSpeed: Double.random(in: 3.7...4.5, using: &rng))
-                let r = BallSimulation.run(launch)
-                if r.settled, r.settleTime < 26 { results[i] = r }
+                results[i] = BallSimulation.run(launch)
             }
             let all = results.compactMap { $0 }
             results.deallocate()
-            if let hit = all.first(where: { $0.pocketIndex == target }) { return hit }
-            if fallback == nil { fallback = all.first }
+            let good = all.filter { $0.settled && $0.settleTime < 26 }
+            if let hit = good.first(where: { $0.pocketIndex == target }) { return hit }
+            if fallback == nil { fallback = good.first }
+            if any == nil { any = all.first }
             round += 1
-            if round > 400, let f = fallback { return f } // practically unreachable; caller re-checks the number
+            if Date().timeIntervalSince(started) > timeLimit, let f = fallback ?? any { return f }
         }
     }
 }

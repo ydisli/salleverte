@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import QuartzCore
 import os
 
 /// Procedural wheel sound driven by the actual simulation: a rolling rumble that follows the ball's
@@ -43,8 +44,17 @@ final class WheelAudio: @unchecked Sendable {
     var volume: Float = 1 { didSet { engine.mainMixerNode.outputVolume = 0.8 * volume } }
     var now: Double { lock.withLockUnchecked { clock } }
 
+    /// When the picture last gave the ball's speed: a rumble only lasts while frames keep coming.
+    private var updatedAt: Double = 0
+
     func update(speed: Float, onTrack: Bool) {
-        lock.withLockUnchecked { rollSpeed = speed; rollOnTrack = onTrack ? 1 : 0 }
+        let at = CACurrentMediaTime()
+        lock.withLockUnchecked { rollSpeed = speed; rollOnTrack = onTrack ? 1 : 0; updatedAt = at }
+    }
+
+    /// The speed the rumble follows: nothing once the picture has stopped telling it for a quarter of a second.
+    func rollingSpeed(at now: Double = CACurrentMediaTime()) -> Float {
+        lock.withLockUnchecked { now - updatedAt > 0.25 ? 0 : rollSpeed }
     }
 
     /// Schedule impacts relative to now (seconds from now).
@@ -65,13 +75,14 @@ final class WheelAudio: @unchecked Sendable {
 
     private func render(_ n: Int, _ buffers: UnsafeMutableAudioBufferListPointer) {
         let sr: Double = 48000
+        let wall = CACurrentMediaTime()
         let (speed, track, t0, starts): (Float, Float, Double, [(Double, Float, Int)]) = lock.withLockUnchecked {
             var st: [(Double, Float, Int)] = []
             let begin = clock
             let end = clock + Double(n) / sr
             while let f = pending.first, f.at < end { st.append((f.at, f.strength, f.kind)); pending.removeFirst() }
             clock = end
-            return (rollSpeed, rollOnTrack, begin, st)
+            return (wall - updatedAt > 0.25 ? 0 : rollSpeed, rollOnTrack, begin, st)
         }
         for s in starts {
             let st = min(1, s.1)

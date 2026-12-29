@@ -2,6 +2,7 @@ import Foundation
 @preconcurrency import Metal
 import MetalKit
 import simd
+import os
 import RouletteCore
 import SlotCore
 import VideoSlotCore
@@ -21,6 +22,11 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     // pipelines
     private var mainPSO: MTLRenderPipelineState!
+    /// The same shading for the wheel's own parts, without coverage writes, so hidden layers are never traced;
+    /// and the same again built without tracing, for when the chip cannot afford a ray (the code for rays alone
+    /// makes the shader several times slower, even where it traces nothing).
+    private var wheelPSO: MTLRenderPipelineState!
+    private var wheelPlainPSO: MTLRenderPipelineState!
     private var platePSO: MTLRenderPipelineState!
     private var shadowPSO: MTLRenderPipelineState!
     private var finalPSO: MTLRenderPipelineState!
@@ -105,6 +111,28 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var plates: [String: MTLTexture] = [:]
     /// The pictures in memory, the one seen last at the end.
     private var plateOrder: [String] = []
+    /// Pictures read ahead on a background queue, waiting to be used (guarded by its lock).
+    private let platesAhead = OSAllocatedUnfairLock<[String: MTLTexture]>(uncheckedState: [:])
+    private var platesAsked: Set<String> = []
+    private let plateQueue = DispatchQueue(label: "plates ahead", qos: .utility)
+
+    /// The views a player moves between without a word from the menu: the next one is read before it is needed,
+    /// so pressing Spin (betting to wheel) never waits on the disk inside a frame.
+    private static let plateGroups: [[String]] = [["betting", "table", "wheel"], ["craps", "dice"], ["bigsix", "bigsix_wheel"],
+                                                   ["lobby", "lobby_cards", "lobby_poker", "lobby_machines", "lobby_video"]]
+
+    private func readAhead(around name: String) {
+        let cap = device.supportsBCTextureCompression ? 12 : 4
+        platesAhead.withLockUnchecked { ahead in for k in Array(ahead.keys) where plates[k] != nil { ahead[k] = nil } }   // read twice: keep one
+        guard let group = Self.plateGroups.first(where: { $0.contains(name) }), group.count < cap else { return }
+        for n in group where plates[n] == nil && !platesAsked.contains(n) {
+            platesAsked.insert(n)
+            plateQueue.async { [device, platesAhead] in
+                guard let t = try? Assets.loadPlate(n, device: device) else { return }
+                platesAhead.withLockUnchecked { $0[n] = t }
+            }
+        }
+    }
     private var prefiltered: MTLTexture!
     private var irradiance: MTLTexture!
     private var wood: MTLTexture!
@@ -116,6 +144,10 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let prefilterLevels = 7
     /// The wheel as traced geometry: one acceleration structure for the bowl, one for the rotor, one for the ball.
     private var wheelBLAS: [MTLAccelerationStructure] = []
+    /// Each triangle's normals, texture place and material, read by the traced rays: it has to be resident wherever they run.
+    private var wheelTriData: [MTLBuffer] = []
+    /// How many rays the wheel's reflections get, from what the last frames cost (stills always get them all).
+    private let rayBudget = RayBudget(fixedFull: Review.on && PerfLog.shared == nil)
     private var wheelTLAS: [MTLAccelerationStructure] = []
     private var wheelInstances: [MTLBuffer] = []
     private var tlasScratch: MTLBuffer!
@@ -198,6 +230,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         var fewRays = !device.supportsFamily(.apple9)
         #endif
         constants.setConstantValue(&fewRays, type: .bool, index: 1)
+        var allParts = true
+        constants.setConstantValue(&allParts, type: .bool, index: 2)
 
         let d = MTLRenderPipelineDescriptor()
         d.vertexFunction = lib.makeFunction(name: "vs_main")
@@ -207,6 +241,14 @@ final class Renderer: NSObject, MTKViewDelegate {
         d.depthAttachmentPixelFormat = .depth32Float
         d.rasterSampleCount = 4
         mainPSO = try device.makeRenderPipelineState(descriptor: d)
+        allParts = false
+        constants.setConstantValue(&allParts, type: .bool, index: 2)
+        d.fragmentFunction = try lib.makeFunction(name: "fs_main", constantValues: constants)
+        wheelPSO = try device.makeRenderPipelineState(descriptor: d)
+        var untraced = false
+        constants.setConstantValue(&untraced, type: .bool, index: 0)
+        d.fragmentFunction = try lib.makeFunction(name: "fs_main", constantValues: constants)
+        wheelPlainPSO = try device.makeRenderPipelineState(descriptor: d)
 
         d.vertexFunction = lib.makeFunction(name: "vs_fullscreen")
         d.fragmentFunction = lib.makeFunction(name: "fs_plate")
@@ -282,7 +324,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             g.vertexBuffer = device.makeBuffer(bytes: pos, length: pos.count * 4)
             g.vertexStride = 12; g.vertexFormat = .float3
             g.triangleCount = pos.count / 9
-            g.primitiveDataBuffer = device.makeBuffer(bytes: tri, length: tri.count * 4)
+            let triData = device.makeBuffer(bytes: tri, length: tri.count * 4)!
+            wheelTriData.append(triData)
+            g.primitiveDataBuffer = triData
             g.primitiveDataStride = 64; g.primitiveDataElementSize = 64
             g.opaque = true
             let d = MTLPrimitiveAccelerationStructureDescriptor()
@@ -362,8 +406,14 @@ final class Renderer: NSObject, MTKViewDelegate {
     /// The picture behind a camera, read the first time the player goes there.
     private func plate(_ name: String) -> MTLTexture {
         if let p = plates[name] { plateOrder.removeAll { $0 == name }; plateOrder.append(name); return p }
-        while plateOrder.count >= (device.supportsBCTextureCompression ? 12 : 4) { plates[plateOrder.removeFirst()] = nil }
+        while plateOrder.count >= (device.supportsBCTextureCompression ? 12 : 4) {
+            let gone = plateOrder.removeFirst(); plates[gone] = nil; platesAsked.remove(gone)
+        }
         plateOrder.append(name)
+        defer { readAhead(around: name) }
+        if let ready = platesAhead.withLockUnchecked({ $0.removeValue(forKey: name) }) { plates[name] = ready; return ready }
+        let readStart = CACurrentMediaTime()
+        defer { PerfLog.shared?.readInFrame((CACurrentMediaTime() - readStart) * 1000) }
         let p = (try? Assets.loadPlate(name, device: device)) ?? {
             // a camera added before its plate is rendered: a dark stand-in, so the art export still runs
             print("warning: no plate for \(name); run ./run.sh --plates")
@@ -582,6 +632,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         (view as? TouchMTKView)?.tick()
         #endif
         let cpuStart = CACurrentMediaTime()
+        let perf = PerfLog.shared
         casino?.tally()
         let t = model.now()
         let dt = Float(lastTime == 0 ? 1.0 / 60 : min(0.1, t - lastTime))
@@ -747,8 +798,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         fu.ballPos = SIMD4(ball, Float(WheelSpec.ballRadius))
         fu.params = SIMD4(1.0, 0.00025, 1.0, Float(prefilterLevels))
         let traceWheel = traces && (currentCamera == "wheel" || currentCamera == "table")
-        fu.look = SIMD4(Float(ProcessInfo.processInfo.environment["LAMP"] ?? "") ?? 7, 0, 0, 0)
-        fu.rotor = SIMD4(rotorA, traceWheel ? 1 : 0, 0, 0)
+        let rays = traceWheel ? rayBudget.rays(pixels: Double(size.width * size.height)) : (metal: Float(0), coat: Float(0))
+        let traceNow = rays.metal > 0
+        fu.look = SIMD4(Float(ProcessInfo.processInfo.environment["LAMP"] ?? "") ?? 7, rays.metal, rays.coat, 0)
+        fu.rotor = SIMD4(rotorA, traceNow ? 1 : 0, 0, 0)
 
         let rotorM = float4x4.rotor(rotorA)
         func modelFor(_ tr: Transform) -> float4x4 { tr == .rotor ? rotorM : .identity }
@@ -829,6 +882,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         me.setFragmentSamplerState(shadowCmp, index: 2)
         if let wheelScene { me.setFragmentAccelerationStructure(wheelScene, bufferIndex: 6) }
         for b in wheelBLAS { me.useResource(b, usage: .read, stages: .fragment) }
+        me.useResources(wheelTriData, usage: .read, stages: .fragment)
+        me.setRenderPipelineState(traceWheel && !traceNow ? wheelPlainPSO : wheelPSO)
         for (k, m) in meshes.enumerated() {
             me.setVertexBuffer(wheelAO[k], offset: 0, index: 5)
             var ou = ObjectU(model: modelFor(m.transform), info: SIMD4(Int32(m.material), 0xF, 0, 0))
@@ -837,6 +892,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             me.setVertexBuffer(m.vb, offset: 0, index: 0)
             me.drawIndexedPrimitives(type: .triangle, indexCount: m.count, indexType: .uint32, indexBuffer: m.ib, indexBufferOffset: 0)
         }
+        me.setRenderPipelineState(mainPSO)
         me.setVertexBuffer(noAO, offset: 0, index: 5)
         // ball: 4 sub-frame positions, each writing one MSAA sample -> exact 4-tap shutter motion blur
         let shutter = 0.5 / 60.0
@@ -1132,12 +1188,18 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
         }
 
+        let pixels = Double(size.width * size.height)
         cb.addCompletedHandler { [weak self] buf in
             let ms = (buf.gpuEndTime - buf.gpuStartTime) * 1000
-            Task { @MainActor in self?.frameTimeMS = self!.frameTimeMS * 0.9 + ms * 0.1 }
+            perf?.gpuFrame(ms)
+            Task { @MainActor in
+                guard let self else { return }
+                self.frameTimeMS = self.frameTimeMS * 0.9 + ms * 0.1
+                self.rayBudget.frame(ms: ms, rays: rays, pixels: pixels)
+            }
         }
         cb.present(drawable)
         cb.commit()
-        _ = cpuStart
+        perf?.frame(start: cpuStart, end: CACurrentMediaTime(), label: "\(currentCamera) \(model.phase) rays \(Int(rays.metal))")
     }
 }

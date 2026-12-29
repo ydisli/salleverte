@@ -6,6 +6,9 @@ using namespace raytracing;
 constant float PI = 3.14159265358979;
 constant bool TRACED [[function_constant(0)]];      // false on chips that cannot trace rays
 constant bool FEW_RAYS [[function_constant(1)]];    // chips that trace without hardware for it
+// false for the wheel's own pipeline: it writes no coverage and throws no fragment away, so the chip can skip every
+// layer of the wheel that is hidden before running its rays (with either, each layer behind would be traced too)
+constant bool ALL_PARTS [[function_constant(2)]];
 
 // ------------------------------------------------------------------ shared structs (mirror Swift)
 struct VertexIn { packed_float3 p; packed_float3 n; float2 uv; };
@@ -55,7 +58,7 @@ struct VOut {
 struct GOut {
     half4 color [[color(0)]];
     float2 aux [[color(1)]];      // x = view depth * coverage, y = coverage (live geometry)
-    uint mask [[sample_mask]];
+    uint mask [[sample_mask, function_constant(ALL_PARTS)]];
 };
 
 // ------------------------------------------------------------------ helpers
@@ -291,7 +294,7 @@ fragment GOut fs_main(VOut in [[stage_in]],
                       sampler shadowCmp [[sampler(2)]]) {
     Material m = mats[o.info.x];
     int texMode = int(m.props.w);
-    if (texMode == 10) {
+    if (ALL_PARTS && texMode == 10) {
         // Slot reel seen through the machine's glass. Only what the window shows is drawn: the ray from the
         // eye through this point must cross the glass plane (x = slot0.x, facing -x) inside the window.
         float3 e = f.cameraPos.xyz;
@@ -331,7 +334,7 @@ fragment GOut fs_main(VOut in [[stage_in]],
         GOut out;
         out.color = half4(half3(min(col, 6e4)), 1.0);
         out.aux = float2(in.viewZ, 1.0);
-        out.mask = uint(o.info.y);
+        if (ALL_PARTS) out.mask = uint(o.info.y);
         return out;
     }
     if (texMode == 12) {
@@ -389,7 +392,7 @@ fragment GOut fs_main(VOut in [[stage_in]],
         GOut out;
         out.color = half4(half3(min(col, 6e4)), 1.0);
         out.aux = float2(in.viewZ, 1.0);
-        out.mask = uint(o.info.y);
+        if (ALL_PARTS) out.mask = uint(o.info.y);
         return out;
     }
     float3 albedo = m.base.rgb;
@@ -513,7 +516,8 @@ fragment GOut fs_main(VOut in [[stage_in]],
         else if (texMode != 8) rough = clamp(rough * (0.9 + 0.25 * smudge), 0.02, 1.0);
     }
     bool traced = TRACED && f.rotor.y > 0.5 && o.info.z < 2;           // the wheel and the ball, at the wheel's cameras
-    // nothing traced: without the room in the way, the lamp would lie on the lacquer as a wide haze
+    // nothing traced (a chip without it, or one that cannot afford it at this size): without the room in the way,
+    // the lamp would lie on the lacquer as a wide haze
     float calm = !TRACED && o.info.z < 2 ? 0.15 : 1.0;
     if (traced && coat > 0.0) { coatRough = 0.03 + 0.25 * max(coatRough - 0.05, 0.0); nOff *= 0.35; }
     float3 N = normalize(normalize(in.wnorm) + nOff);
@@ -607,7 +611,8 @@ fragment GOut fs_main(VOut in [[stage_in]],
         rx *= min(1.0, 0.25 / max(length(rx), 1e-5)); ry *= min(1.0, 0.25 / max(length(ry), 1e-5));
         float3 tu = normalize(cross(R, abs(R.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0))), tv = cross(R, tu);
         float turn = hash13(float3(in.pos.xy, 7.0)) * 2.0 * PI;
-        const int RAYS = metal > 0.5 ? (FEW_RAYS ? 5 : 14) : (FEW_RAYS ? 2 : 6);
+        // as many as this chip affords at this size (the renderer measures it): 14 and 6 at most
+        const int RAYS = min(int(metal > 0.5 ? f.look.y : f.look.z), FEW_RAYS ? (metal > 0.5 ? 5 : 2) : 14);
         for (int k = 0; k < RAYS; k++) {
             float an = turn + float(k) * 2.39996, ra = sqrt((float(k) + 0.5) / float(RAYS));
             float2 j = float2(cos(an), sin(an)) * ra;
@@ -635,7 +640,7 @@ fragment GOut fs_main(VOut in [[stage_in]],
     GOut out;
     out.color = half4(half3(min(color, 6e4)), 1.0);
     out.aux = float2(in.viewZ, 1.0);
-    out.mask = uint(o.info.y);
+    if (ALL_PARTS) out.mask = uint(o.info.y);
     return out;
 }
 
